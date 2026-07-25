@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Hand Sword Control</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; overflow: hidden;
+    background: #05070d;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    color: #eee;
+    height: 100%;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw; height: 100vh;
+  }
+  video {
+    display: none;
+  }
+  canvas {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%;
+  }
+  #ui {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+    background: rgba(10,12,20,0.6);
+    padding: 10px 20px;
+    border-radius: 10px;
+    text-align: center;
+    backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.08);
+    z-index: 5;
+  }
+  #ui h1 {
+    font-size: 15px; margin: 0 0 4px; letter-spacing: 0.5px;
+    color: #9fd3ff;
+  }
+  #ui p { margin: 0; font-size: 12px; color: #aab; }
+  #startBtn {
+    margin-top: 8px;
+    background: linear-gradient(135deg,#3a6df0,#7b3af0);
+    border: none; color: white; padding: 8px 18px;
+    border-radius: 8px; font-size: 13px; cursor: pointer;
+    font-weight: 600;
+  }
+  #startBtn:hover { filter: brightness(1.1); }
+  #status {
+    position: absolute; bottom: 12px; left: 12px;
+    font-size: 12px; color: #7f8; background: rgba(0,0,0,0.4);
+    padding: 6px 10px; border-radius: 6px; z-index: 5;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="video" playsinline></video>
+  <canvas id="output"></canvas>
+  <div id="ui">
+    <h1>⚔ Hand Sword Control</h1>
+    <p>Show your hand(s) to the camera — a sword follows each hand's grip and angle.</p>
+    <button id="startBtn">Start Camera</button>
+  </div>
+  <div id="status">Idle</div>
+</div>
+
+<script type="module">
+import {
+  HandLandmarker,
+  FilesetResolver
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video = document.getElementById('video');
+const canvas = document.getElementById('output');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const statusEl = document.getElementById('status');
+const ui = document.getElementById('ui');
+
+let handLandmarker = null;
+let running = false;
+let lastVideoTime = -1;
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+async function setup() {
+  statusEl.textContent = 'Loading hand-tracking model...';
+  const filesetResolver = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  handLandmarker = await HandLandmarker.createFromOptions(filesetResolver, {
+    baseOptions: {
+      modelAssetPath:
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numHands: 2,
+    minHandDetectionConfidence: 0.5,
+    minHandPresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+
+  statusEl.textContent = 'Requesting camera...';
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: 960, height: 720, facingMode: 'user' }
+  });
+  video.srcObject = stream;
+  await new Promise(res => (video.onloadedmetadata = res));
+  video.play();
+
+  ui.style.display = 'none';
+  statusEl.textContent = 'Tracking...';
+  running = true;
+  requestAnimationFrame(loop);
+}
+
+startBtn.addEventListener('click', () => {
+  startBtn.disabled = true;
+  startBtn.textContent = 'Starting...';
+  setup().catch(err => {
+    statusEl.textContent = 'Error: ' + err.message;
+    startBtn.disabled = false;
+    startBtn.textContent = 'Start Camera';
+  });
+});
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+// Draw a sword blade+hilt anchored at (hx,hy), pointing at angle `angle`,
+// scaled by `scale`, in canvas pixel space. handedness flips the guard side.
+function drawSword(hx, hy, angle, scale, color, handed) {
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.rotate(angle);
+
+  const bladeLen = 340 * scale;
+  const bladeWidth = 22 * scale;
+  const guardWidth = 70 * scale;
+  const gripLen = 60 * scale;
+
+  // Blade (pointing along +x)
+  const bladeGrad = ctx.createLinearGradient(0, -bladeWidth, 0, bladeWidth);
+  bladeGrad.addColorStop(0, '#e8eef5');
+  bladeGrad.addColorStop(0.5, '#ffffff');
+  bladeGrad.addColorStop(1, '#c7d2de');
+  ctx.beginPath();
+  ctx.moveTo(0, -bladeWidth * 0.5);
+  ctx.lineTo(bladeLen * 0.85, -bladeWidth * 0.28);
+  ctx.lineTo(bladeLen, 0);
+  ctx.lineTo(bladeLen * 0.85, bladeWidth * 0.28);
+  ctx.lineTo(0, bladeWidth * 0.5);
+  ctx.closePath();
+  ctx.fillStyle = bladeGrad;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 18 * scale;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+  ctx.lineWidth = Math.max(1, 1.5 * scale);
+  ctx.stroke();
+
+  // Fuller (center line glow)
+  ctx.beginPath();
+  ctx.moveTo(4 * scale, 0);
+  ctx.lineTo(bladeLen * 0.9, 0);
+  ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.5;
+  ctx.lineWidth = Math.max(1, 2 * scale);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Guard (crossguard)
+  ctx.beginPath();
+  ctx.moveTo(0, -guardWidth / 2);
+  ctx.lineTo(10 * scale, -guardWidth / 2);
+  ctx.lineTo(10 * scale, guardWidth / 2);
+  ctx.lineTo(0, guardWidth / 2);
+  ctx.closePath();
+  ctx.fillStyle = '#b8860b';
+  ctx.fill();
+  ctx.strokeStyle = '#5c4409';
+  ctx.lineWidth = Math.max(1, 1.5 * scale);
+  ctx.stroke();
+
+  // Grip (handle), extends behind the guard
+  ctx.beginPath();
+  ctx.rect(-gripLen, -bladeWidth * 0.32, gripLen, bladeWidth * 0.64);
+  ctx.fillStyle = '#3b2a1a';
+  ctx.fill();
+  ctx.strokeStyle = '#20140a';
+  ctx.lineWidth = Math.max(1, 1 * scale);
+  ctx.stroke();
+
+  // Pommel
+  ctx.beginPath();
+  ctx.arc(-gripLen, 0, 9 * scale, 0, Math.PI * 2);
+  ctx.fillStyle = '#b8860b';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function loop() {
+  if (!running) return;
+
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const results = handLandmarker.detectForVideo(video, performance.now());
+
+    ctx.save();
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Draw mirrored video feed as background
+    ctx.save();
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+    ctx.filter = 'brightness(0.55) saturate(1.1)';
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.filter = 'none';
+    ctx.restore();
+
+    const handCount = results.landmarks ? results.landmarks.length : 0;
+    statusEl.textContent = handCount
+      ? `Tracking ${handCount} hand${handCount > 1 ? 's' : ''}`
+      : 'No hand detected — show your hand to the camera';
+
+    if (results.landmarks) {
+      results.landmarks.forEach((lm, i) => {
+        const handedness = results.handedness[i]?.[0]?.categoryName || 'Right';
+        // Landmarks are normalized [0,1] in the *unmirrored* camera frame.
+        // Mirror x to match the mirrored video we drew.
+        const toPx = p => ({ x: (1 - p.x) * canvas.width, y: p.y * canvas.height });
+
+        const wrist = toPx(lm[0]);
+        const middleMCP = toPx(lm[9]);
+        const indexMCP = toPx(lm[5]);
+        const pinkyMCP = toPx(lm[17]);
+        const middleTip = toPx(lm[12]);
+
+        // Direction the sword points: wrist -> middle finger MCP (extended forward)
+        const dx = middleMCP.x - wrist.x;
+        const dy = middleMCP.y - wrist.y;
+        const angle = Math.atan2(dy, dx);
+
+        // Scale sword by hand size (palm width)
+        const palmWidth = dist(indexMCP, pinkyMCP);
+        const scale = Math.max(0.35, Math.min(2.2, palmWidth / 90));
+
+        // Grip position: slightly forward of the wrist toward the palm
+        const gripX = wrist.x + dx * 0.25;
+        const gripY = wrist.y + dy * 0.25;
+
+        const color = handedness === 'Left' ? '#4fd3ff' : '#ff5f5f';
+        drawSword(gripX, gripY, angle, scale, color, handedness);
+
+        // Small glowing marker at the wrist grip point
+        ctx.beginPath();
+        ctx.arc(gripX, gripY, 6, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      });
+    }
+
+    ctx.restore();
+  }
+
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
